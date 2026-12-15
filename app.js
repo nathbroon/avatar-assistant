@@ -67,6 +67,7 @@ const DEFAULTS = {
   persona: "Warm, witty and down to earth. Talks like a helpful friend, not a call-centre agent.",
   notes: "",
   lang: "en-GB",
+  stt: "gemini",
   handsFree: false,
   history: [],
 };
@@ -125,7 +126,7 @@ function setMicState(state) {
   el.mic.classList.remove("listening", "speaking", "thinking");
   if (state) el.mic.classList.add(state);
   const hints = {
-    listening: "Listening… tap to stop",
+    listening: "Listening… tap to send",
     thinking: "Thinking… tap to cancel",
     speaking: "Tap to interrupt",
     "": recognitionSupported() ? "Tap the mic and talk" : "Voice input isn't supported in this browser, so type instead",
@@ -330,14 +331,180 @@ setInterval(() => {
 }, 150);
 
 // ---------- Ears ----------
+// Two ways to listen:
+//  "gemini"  – record raw audio with the mic and let Gemini hear it (works in every modern browser,
+//              including iPhone home-screen apps). This is the default.
+//  "browser" – the browser's own speech recognition (Chrome/Safari only; faster when it works).
 
-function recognitionSupported() {
+function browserSRSupported() {
   return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+}
+function recorderSupported() {
+  return !!(navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode);
+}
+function recognitionSupported() {
+  return recorderSupported() || browserSRSupported();
+}
+function sttMode() {
+  if (S.stt === "browser" && browserSRSupported()) return "browser";
+  return recorderSupported() ? "gemini" : (browserSRSupported() ? "browser" : "none");
 }
 
 function startListening() {
-  if (!recognitionSupported()) { toggleKeyboard(true); return; }
   if (listening) return;
+  const mode = sttMode();
+  if (mode === "gemini") return startRecording();
+  if (mode === "browser") return startBrowserSR();
+  showError("This browser can't use the microphone, so please type instead.");
+  toggleKeyboard(true);
+}
+function stopListening(cancel = false) {
+  if (!listening) return;
+  if (rec) stopRecording(cancel);
+  else if (recognition) cancel ? recognition.abort() : recognition.stop();
+}
+
+// --- Recorder (mic -> WAV -> Gemini) ---
+
+let rec = null;
+let workletReady = null;
+const WORKLET = `
+class RecTap extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch && ch.length) this.port.postMessage(ch.slice(0));
+    return true;
+  }
+}
+registerProcessor("rec-tap", RecTap);`;
+
+function setAudioSession(type) {
+  try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {}
+}
+
+async function startRecording() {
+  listening = true;               // claim immediately so double taps don't start two
+  setMicState("listening");
+  setStatus("Starting mic…", "busy");
+  el.capUser.textContent = "";
+  el.capBot.classList.remove("error");
+  let stream;
+  try {
+    setAudioSession("play-and-record");
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+  } catch (e) {
+    listening = false;
+    setAudioSession("auto");
+    setMicState(""); setStatus("Online");
+    S.handsFree = false; syncHandsFree();
+    const msg = (e && e.name === "NotAllowedError")
+      ? "Microphone access is blocked. Allow the microphone for this site in your browser settings (on iPhone: Settings → Apps → Safari → Microphone, or the aA menu → Website Settings), then try again."
+      : (e && e.name === "NotFoundError") ? "No microphone was found on this device."
+      : "Couldn't start the microphone: " + (e?.message || e);
+    showError(msg);
+    return;
+  }
+  try {
+    const ctx = head.audioCtx;
+    await ctx.resume();
+    if (!workletReady) {
+      const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+      workletReady = ctx.audioWorklet.addModule(url);
+    }
+    await workletReady;
+    const src = ctx.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(ctx, "rec-tap");
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+
+    const r = rec = {
+      stream, src, node, mute, chunks: [], rate: ctx.sampleRate,
+      t0: performance.now(), heard: false, lastLoud: 0, floor: 0.004, done: false,
+    };
+    node.port.onmessage = (ev) => {
+      if (r.done) return;
+      const f = ev.data;
+      r.chunks.push(f);
+      let sum = 0;
+      for (let i = 0; i < f.length; i++) sum += f[i] * f[i];
+      const rms = Math.sqrt(sum / f.length);
+      const now = performance.now();
+      const el_ = now - r.t0;
+      if (el_ < 400) { r.floor = Math.max(r.floor, rms); return; }   // learn background noise
+      const thresh = Math.max(0.015, r.floor * 2.5);
+      if (rms > thresh) { r.heard = true; r.lastLoud = now; }
+      el.mic.style.transform = `scale(${1 + Math.min(0.25, rms * 4)})`;
+      if (r.heard && now - r.lastLoud > 1300) stopRecording(false);       // you stopped talking
+      else if (!r.heard && el_ > 9000) stopRecording(true);               // nothing said
+      else if (el_ > 45000) stopRecording(false);                        // safety limit
+    };
+    setStatus("Listening", "busy");
+    el.hint.textContent = "Listening… I'll send when you pause, or tap to send now";
+    try { head.lookAtCamera(1500); } catch {}
+  } catch (e) {
+    console.warn(e);
+    stream.getTracks().forEach((t) => t.stop());
+    listening = false; rec = null;
+    setMicState(""); setStatus("Online");
+    showError("Couldn't start recording: " + (e?.message || e));
+  }
+}
+
+function stopRecording(cancel) {
+  const r = rec;
+  if (!r || r.done) return;
+  r.done = true;
+  rec = null;
+  listening = false;
+  try { r.src.disconnect(); r.node.disconnect(); r.mute.disconnect(); } catch {}
+  r.stream.getTracks().forEach((t) => t.stop());   // release the mic so iPhone audio goes back to the speaker
+  setAudioSession("auto");
+  el.mic.style.transform = "";
+  setMicState(""); setStatus("Online");
+  if (cancel || !r.heard) {
+    el.hint.textContent = "I didn't hear anything. Tap the mic and try again.";
+    if (S.handsFree) { S.handsFree = false; syncHandsFree(); }
+    return;
+  }
+  const wav = encodeWav(r.chunks, r.rate, 16000);
+  send({ audio: wav });
+}
+
+function encodeWav(chunks, inRate, outRate) {
+  let len = 0;
+  for (const c of chunks) len += c.length;
+  const input = new Float32Array(len);
+  let o = 0;
+  for (const c of chunks) { input.set(c, o); o += c.length; }
+  const ratio = inRate / outRate;
+  const outLen = Math.floor(len / ratio);
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const a = Math.floor(i * ratio), b = Math.min(len, Math.floor((i + 1) * ratio));
+    let s = 0;
+    for (let j = a; j < b; j++) s += input[j];
+    const v = Math.max(-1, Math.min(1, s / Math.max(1, b - a)));
+    pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const dv = new DataView(buf);
+  const w = (p, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(p + i, str.charCodeAt(i)); };
+  w(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVE");
+  w(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, outRate, true); dv.setUint32(28, outRate * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  w(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// --- Browser speech recognition ---
+
+function startBrowserSR() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   recognition = new SR();
   recognition.lang = S.lang;
@@ -345,6 +512,7 @@ function startListening() {
   recognition.continuous = false;
   recognition.maxAlternatives = 1;
   let finalText = "";
+  let failed = false;
   recognition.onresult = (ev) => {
     let interim = "";
     for (let i = ev.resultIndex; i < ev.results.length; i++) {
@@ -355,18 +523,22 @@ function startListening() {
     el.capUser.textContent = (finalText + interim).trim();
   };
   recognition.onerror = (ev) => {
-    if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-      showError("Microphone access was blocked. Allow it in your browser settings, or type instead.");
-      S.handsFree = false; syncHandsFree();
+    if (ev.error === "aborted" || ev.error === "no-speech") return;
+    failed = true;
+    if (recorderSupported()) {
+      S.stt = "gemini"; saveSettings();
+      showError(`Browser speech recognition failed (${ev.error}), so I've switched to "Gemini hears the audio". Tap the mic again.`);
+    } else {
+      showError(`Speech recognition failed (${ev.error}). Please type instead.`);
     }
   };
   recognition.onend = () => {
     listening = false;
-    setMicState("");
-    setStatus("Online");
+    recognition = null;
+    setMicState(""); setStatus("Online");
     const text = finalText.trim();
     if (text) send(text);
-    else if (S.handsFree) { el.hint.textContent = "Hands-free is on, but I didn't hear anything. Tap the mic."; }
+    else if (!failed) el.hint.textContent = "I didn't hear anything. Tap the mic and try again.";
   };
   try {
     recognition.start();
@@ -377,11 +549,9 @@ function startListening() {
     try { head.lookAtCamera(1500); } catch {}
   } catch (e) {
     console.warn(e);
+    recognition = null;
+    if (recorderSupported()) { S.stt = "gemini"; saveSettings(); startRecording(); }
   }
-}
-
-function stopListening() {
-  if (recognition && listening) recognition.stop();
 }
 
 // ---------- Brain ----------
@@ -407,9 +577,10 @@ function systemPrompt() {
   ].filter((x) => x !== null).join("\n");
 }
 
-async function send(text) {
-  text = text.trim();
-  if (!text) return;
+async function send(input) {
+  const audio = typeof input === "object" ? input.audio : null;
+  let text = typeof input === "string" ? input.trim() : "";
+  if (!text && !audio) return;
   if (!S.key) {
     showError("Add your free Gemini API key in Settings first.");
     openSettings();
@@ -417,10 +588,11 @@ async function send(text) {
   }
   interrupt();
   const myGen = generation;
-  el.capUser.textContent = text;
+  el.capUser.textContent = audio ? "🎤 …" : text;
   el.capBot.textContent = "";
   el.capBot.classList.remove("error");
-  S.history.push({ role: "user", text });
+  const userTurn = { role: "user", text: audio ? "(voice message)" : text };
+  S.history.push(userTurn);
   saveSettings();
   renderLog();
 
@@ -434,6 +606,12 @@ async function send(text) {
     role: m.role === "model" ? "model" : "user",
     parts: [{ text: m.text }],
   }));
+  if (audio) {
+    contents[contents.length - 1].parts = [
+      { inlineData: { mimeType: "audio/wav", data: audio } },
+      { text: "(This is the user speaking to you. Start your reply with an exact transcript of what they said inside <heard>…</heard>, then answer them.)" },
+    ];
+  }
   const body = {
     systemInstruction: { parts: [{ text: systemPrompt() }] },
     contents,
@@ -446,8 +624,17 @@ async function send(text) {
   let moodHandled = false;
 
   const flush = (final) => {
-    // Hold back anything from a <remember> tag onwards
     let visible = full;
+    // Voice turns start with <heard>transcript</heard>
+    const hm = visible.match(/<heard>([\s\S]*?)<\/heard>/i);
+    if (hm) {
+      if (!userTurn.heard) { userTurn.heard = hm[1].trim(); el.capUser.textContent = userTurn.heard; }
+      visible = visible.replace(hm[0], "").replace(/^\s+/, "");
+    } else if (/^\s*<(h(e(a(r(d)?)?)?)?)?$|^\s*<heard>/i.test(visible)) {
+      if (!final) return;
+      visible = visible.replace(/^\s*<heard>/i, "");
+    }
+    // Hold back anything from a <remember> tag onwards
     const tagAt = visible.search(/<rem/i);
     if (tagAt >= 0) visible = visible.slice(0, tagAt);
     else if (!final) {
@@ -537,7 +724,9 @@ async function send(text) {
       const add = remembers.filter((r) => !existing.toLowerCase().includes(r.toLowerCase()));
       if (add.length) S.notes = (existing ? existing + "\n" : "") + add.map((r) => "- " + r).join("\n");
     }
-    const clean = full.replace(/<remember>[\s\S]*?<\/remember>/gi, "").replace(/\[mood:\s*\w+\]/gi, "").trim();
+    if (audio && userTurn.heard) { userTurn.text = userTurn.heard; delete userTurn.heard; }
+    else if (audio) delete userTurn.heard;
+    const clean = full.replace(/<heard>[\s\S]*?<\/heard>/gi, "").replace(/<remember>[\s\S]*?<\/remember>/gi, "").replace(/\[mood:\s*\w+\]/gi, "").trim();
     S.history.push({ role: "model", text: clean });
     if (S.history.length > 200) S.history = S.history.slice(-200);
     saveSettings();
@@ -590,6 +779,7 @@ function fillSettings() {
   $("s-persona").value = S.persona;
   $("s-notes").value = S.notes;
   $("s-lang").value = S.lang;
+  $("s-stt").value = S.stt;
 }
 
 function openSettings() {
@@ -611,6 +801,7 @@ async function applySettings() {
   S.persona = $("s-persona").value;
   S.notes = $("s-notes").value;
   S.lang = $("s-lang").value;
+  S.stt = $("s-stt").value;
   saveSettings();
   el.nameLabel.textContent = botName();
   systemVoiceCache = null;
@@ -650,7 +841,7 @@ function syncHandsFree() {
 }
 
 el.mic.addEventListener("click", () => {
-  if (listening) { stopListening(); return; }
+  if (listening) { stopListening(false); return; }
   if (avatarBusy()) { interrupt(); wasBusy = false; }
   startListening();
 });
