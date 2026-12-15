@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0f1420">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Avatar Assistant</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.186/build/three.module.js/+esm",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186/examples/jsm/"
+  } }
+  </script>
+</head>
+<body>
+  <div id="stage"></div>
+
+  <header id="topbar">
+    <div id="who"><span id="name-label">Assistant</span><span id="status">Offline</span></div>
+    <div class="top-actions">
+      <button id="btn-log" class="icon-btn" aria-label="Conversation">
+        <svg viewBox="0 0 24 24"><path d="M4 5h16v10H8l-4 4z"/></svg>
+      </button>
+      <button id="btn-settings" class="icon-btn" aria-label="Settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <section id="log" hidden></section>
+
+  <section id="captions" aria-live="polite">
+    <div id="cap-user"></div>
+    <div id="cap-bot"></div>
+  </section>
+
+  <footer id="controls">
+    <form id="text-form" hidden>
+      <input id="text-input" type="text" placeholder="Type a message…" autocomplete="off" enterkeyhint="send">
+      <button type="submit" class="send-btn" aria-label="Send">
+        <svg viewBox="0 0 24 24"><path d="M3 20l18-8L3 4v6l12 2-12 2z"/></svg>
+      </button>
+    </form>
+    <div class="row">
+      <button id="btn-keyboard" class="round small" aria-label="Type instead">
+        <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+      </button>
+      <button id="btn-mic" class="round big" aria-label="Talk">
+        <svg class="ic-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
+        <svg class="ic-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      </button>
+      <button id="btn-handsfree" class="round small" aria-label="Hands-free conversation" aria-pressed="false">
+        <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 18 0M3 12v4a2 2 0 0 0 2 2h1v-6H3M21 12v4a2 2 0 0 1-2 2h-1v-6h3"/></svg>
+      </button>
+    </div>
+    <div id="hint">Tap the mic and talk</div>
+  </footer>
+
+  <!-- Start overlay (needed so phones allow audio) -->
+  <div id="start" class="overlay">
+    <div class="card">
+      <h1>Avatar Assistant</h1>
+      <p>A talking, listening 3D assistant. It runs in your browser and costs nothing to use.</p>
+      <button id="btn-start" class="primary">Start</button>
+      <div id="progress" hidden>
+        <div class="bar"><div id="progress-fill"></div></div>
+        <div id="progress-text">Loading…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings sheet -->
+  <dialog id="settings">
+    <form method="dialog" id="settings-form">
+      <div class="sheet-head">
+        <h2>Settings</h2>
+        <button value="close" class="link">Done</button>
+      </div>
+
+      <h3>Brain</h3>
+      <label>Gemini API key
+        <input id="s-key" type="password" autocomplete="off" placeholder="Paste your free key">
+      </label>
+      <p class="help">Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. It stays on this device only. On the free tier Google may use conversations to improve its products, so keep secrets out of them.</p>
+      <label>Model
+        <select id="s-model">
+          <option value="gemini-3.8-flash">Gemini 3.8 Flash (smart)</option>
+          <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
+          <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (fastest)</option>
+          <option value="custom">Custom…</option>
+        </select>
+      </label>
+      <label id="s-model-custom-wrap" hidden>Custom model ID
+        <input id="s-model-custom" type="text" placeholder="e.g. gemini-3.8-flash">
+      </label>
+
+      <h3>Look &amp; voice</h3>
+      <label>Avatar
+        <select id="s-avatar"></select>
+      </label>
+      <label>Voice engine
+        <select id="s-engine">
+          <option value="neural">Neural (Kokoro, most natural; one-off download)</option>
+          <option value="system">System voice (instant, lighter)</option>
+        </select>
+      </label>
+      <label>Voice
+        <select id="s-voice"></select>
+      </label>
+      <label>Speaking speed <span id="s-speed-val"></span>
+        <input id="s-speed" type="range" min="0.7" max="1.4" step="0.05">
+      </label>
+
+      <h3>Personality</h3>
+      <label>Assistant's name
+        <input id="s-botname" type="text" maxlength="30">
+      </label>
+      <label>Your name
+        <input id="s-username" type="text" maxlength="40">
+      </label>
+      <label>How it should behave
+        <textarea id="s-persona" rows="3"></textarea>
+      </label>
+      <label>What it knows about you
+        <textarea id="s-notes" rows="5" placeholder="It adds things here when you tell it to remember them. You can edit freely."></textarea>
+      </label>
+
+      <h3>Listening</h3>
+      <label>Language I speak
+        <select id="s-lang">
+          <option value="en-GB">English (UK)</option>
+          <option value="en-US">English (US)</option>
+          <option value="en-AU">English (Australia)</option>
+          <option value="en-IE">English (Ireland)</option>
+        </select>
+      </label>
+
+      <div class="danger-row">
+        <button type="button" id="btn-clear" class="secondary">Clear conversation</button>
+      </div>
+      <p class="help small">Faces from Ready Player Me, Avaturn and AvatarSDK via the TalkingHead project (non-commercial use). Voice: Kokoro via HeadTTS.</p>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
